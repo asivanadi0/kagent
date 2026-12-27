@@ -116,6 +116,11 @@ func TestScopedToolMatchesMCPTool(t *testing.T) {
 	require.Equal(t, "*mcptoolset.mcpTool", innerType.String(), "test must inspect ADK's concrete MCP tool")
 	wrappedType := reflect.TypeFor[scopedTool]()
 	for method := range innerType.Methods() {
+		// GenAIToolType returns google.golang.org/adk/v2/internal/telemetry/tooltype.Type,
+		// an ADK-internal type that external tool wrappers cannot implement.
+		if method.Name == "GenAIToolType" {
+			continue
+		}
 		_, ok := wrappedType.MethodByName(method.Name)
 		require.Truef(t, ok, "scopedTool does not preserve %s.%s; review the new ADK MCP tool capability", innerType, method.Name)
 	}

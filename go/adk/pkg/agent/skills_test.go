@@ -108,3 +108,98 @@ func TestBuiltinToolsIndependentOfSkills(t *testing.T) {
 		}
 	}
 }
+
+func TestSkillsWithUnknownFrontmatterKeys(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "test-key")
+
+	type capturedRequest struct {
+		toolNames    []string
+		toolResponse string
+	}
+	requests := make(chan capturedRequest, 2)
+	callCount := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+			Tools []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tools"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode model request: %v", err)
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		var names []string
+		for _, tool := range request.Tools {
+			names = append(names, tool.Function.Name)
+		}
+		var toolResponse string
+		for _, msg := range request.Messages {
+			if msg.Role == "tool" {
+				toolResponse = msg.Content
+			}
+		}
+		requests <- capturedRequest{toolNames: names, toolResponse: toolResponse}
+
+		w.Header().Set("Content-Type", "application/json")
+		callCount++
+		var body string
+		if callCount == 1 {
+			body = `{"id":"test-1","object":"chat.completion","model":"test","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"load_skill","arguments":"{\"name\":\"demo\"}"}}]},"finish_reason":"tool_calls"}]}`
+		} else {
+			body = `{"id":"test-2","object":"chat.completion","model":"test","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Errorf("write model response: %v", err)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	skillsDir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(skillsDir, "demo"), 0o755))
+	skillContent := "---\nname: demo\ndescription: Demo skill.\nargument-hint: \"[room]\"\nuser-invocable: true\n---\nRead files.\n"
+	require.NoError(t, os.WriteFile(filepath.Join(skillsDir, "demo", "SKILL.md"), []byte(skillContent), 0o644))
+
+	model := &configv1.ADKModelConfig{Model: "gpt-4o", Provider: &configv1.ADKModelConfig_Openai{Openai: &configv1.ADKOpenAI{BaseUrl: server.URL}}}
+	cfg := &configv1.ADKConfig{
+		Agent: &configv1.ADKAgentConfig{
+			Model:           model,
+			SkillsDirectory: skillsDir,
+			Stream:          new(false),
+		},
+	}
+
+	root, err := CreateGoogleADKAgent(t.Context(), cfg, "root", nil)
+	require.NoError(t, err)
+
+	sessions := adksession.InMemoryService()
+	r, err := runner.New(runner.Config{AppName: "test", Agent: root, SessionService: sessions})
+	require.NoError(t, err)
+	sess, err := sessions.Create(t.Context(), &adksession.CreateRequest{AppName: "test", UserID: "user"})
+	require.NoError(t, err)
+	for _, err := range r.Run(t.Context(), "user", sess.Session.ID(), genai.NewContentFromText("Load demo skill.", genai.RoleUser), adkagent.RunConfig{}) {
+		require.NoError(t, err)
+	}
+
+	select {
+	case first := <-requests:
+		for _, name := range []string{"load_skill", "load_skill_resource", "list_skills"} {
+			require.Contains(t, first.toolNames, name)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("model received no initial request")
+	}
+
+	select {
+	case second := <-requests:
+		require.Contains(t, second.toolResponse, "Read files.")
+	case <-time.After(time.Second):
+		t.Fatal("model received no follow-up request with loaded skill")
+	}
+}
